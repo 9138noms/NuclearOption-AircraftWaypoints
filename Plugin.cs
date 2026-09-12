@@ -139,6 +139,14 @@ namespace AircraftWaypoints
             selectedUniqueName = null;
         }
 
+        /// <summary>
+        /// Set when assignments change, so they get written out without waiting for the user
+        /// to save the mission. Route assignment happens after the last mission save in
+        /// practice, so relying on the SaveMission hook meant assignments were silently lost
+        /// on every restart — the route survived, the aircraft it belonged to did not.
+        /// </summary>
+        public static bool assignmentsDirty;
+
         public static void AssignRouteByName(string uniqueName, WaypointRoute route, FormationOffset offset = null)
         {
             if (string.IsNullOrEmpty(uniqueName) || route == null) return;
@@ -147,12 +155,14 @@ namespace AircraftWaypoints
                 formationOffsets[uniqueName] = offset;
             else
                 formationOffsets.Remove(uniqueName);
+            assignmentsDirty = true;
         }
 
         public static void UnassignByName(string uniqueName)
         {
             assignmentsByName.Remove(uniqueName);
             formationOffsets.Remove(uniqueName);
+            assignmentsDirty = true;
         }
 
         public static void AssignToAircraft(Aircraft aircraft, WaypointRoute route, FormationOffset offset = null)
@@ -225,7 +235,7 @@ namespace AircraftWaypoints
             float dist = FastMath.Distance(destination, aircraft.GlobalPosition());
 
             // Dynamic arrival radius: scale with aircraft speed for smoother turns
-            float baseRadius = Plugin.Instance != null ? Plugin.Instance.arrivalRadius.Value : 500f;
+            float baseRadius = Plugin.arrivalRadius?.Value ?? 500f;
             float speedFactor = Mathf.Clamp(aircraft.speed / 150f, 1f, 4f); // faster = wider turn
             float arrivalRadius = baseRadius * speedFactor;
 
@@ -342,7 +352,7 @@ namespace AircraftWaypoints
                 {
                     float turnAngle = Vector3.Angle(dirToCurrent.normalized, dirToNext.normalized);
                     float distToWp = dirToCurrent.magnitude;
-                    float brakeRadius = Plugin.Instance != null ? Plugin.Instance.arrivalRadius.Value : 500f;
+                    float brakeRadius = Plugin.arrivalRadius?.Value ?? 500f;
                     float brakeZone = brakeRadius * 3f;
 
                     if (turnAngle > 30f && distToWp < brakeZone)
@@ -424,6 +434,86 @@ namespace AircraftWaypoints
         }
 
         /// <summary>Called when an aircraft spawns in gameplay — auto-assigns route if mapped.</summary>
+        /// <summary>Unique name of a live aircraft, however the game happens to expose it.</summary>
+        public static string ResolveUniqueName(Aircraft ac)
+        {
+            if (ac == null) return "";
+            if (ac.SavedUnit != null && !string.IsNullOrEmpty(ac.SavedUnit.UniqueName))
+                return ac.SavedUnit.UniqueName;
+            return ac.UniqueName ?? "";
+        }
+
+        /// <summary>
+        /// Link assigned routes to aircraft that are already in the world.
+        ///
+        /// Assignment used to reach the aircraft only through the Spawner.AfterSpawn patch.
+        /// That callback fires when a mission spawns its units, but the mission editor
+        /// spawns through SpawnFromMissionInEditor, which never calls it — so a route
+        /// assigned in the editor was recorded by name and then never applied to anything.
+        /// Reconciling against the live aircraft each second works whichever way the
+        /// aircraft got there, and keeps working if the spawn path changes again.
+        /// </summary>
+        public static void ReconcileAssignments()
+        {
+            if (assignmentsByName.Count == 0) return;
+
+            var all = UnityEngine.Object.FindObjectsOfType<Aircraft>();
+            foreach (var ac in all)
+            {
+                if (ac == null || ac.disabled) continue;
+
+                string uname = ResolveUniqueName(ac);
+                if (string.IsNullOrEmpty(uname)) continue;
+                if (!assignmentsByName.TryGetValue(uname, out var route) || route.waypoints.Count == 0) continue;
+
+                // Already flying this exact route? nothing to do.
+                if (trackedAircraft.TryGetValue(ac.GetInstanceID(), out var state) && state.route == route)
+                    continue;
+
+                formationOffsets.TryGetValue(uname, out var offset);
+                AssignToAircraft(ac, route, offset);
+                Plugin.Log?.LogInfo($"Linked route '{route.name}' to live aircraft '{uname}' (id={ac.GetInstanceID()})");
+            }
+        }
+
+        private static readonly Dictionary<int, string> lastPilotState = new Dictionary<int, string>();
+        private static readonly FieldInfo f_pilotCurrentState = AccessTools.Field(typeof(Pilot), "currentState");
+
+        /// <summary>
+        /// Report the AI state of aircraft we have a route for, whenever it changes.
+        ///
+        /// The flight override only runs inside AIPilotCombatModes.FixedUpdateState, so an
+        /// aircraft sitting in Parked/Taxi/Takeoff is never ours to steer. Printing the state
+        /// makes that visible instead of looking like the route was ignored.
+        /// </summary>
+        public static void LogPilotStates()
+        {
+            foreach (var kv in trackedAircraft)
+            {
+                var ac = kv.Value?.aircraft;
+                if (ac == null || ac.pilots == null) continue;
+
+                string state = null;
+                foreach (var pilot in ac.pilots)
+                {
+                    if (pilot == null) continue;
+                    try
+                    {
+                        string display = pilot.GetCurrentState();
+                        object current = f_pilotCurrentState?.GetValue(pilot);
+                        state = current == null ? display : $"{current.GetType().Name} [{display}]";
+                    }
+                    catch { }
+                    if (!string.IsNullOrEmpty(state)) break;
+                }
+                if (string.IsNullOrEmpty(state)) state = "(no pilot)";
+
+                if (lastPilotState.TryGetValue(kv.Key, out var prev) && prev == state) continue;
+                lastPilotState[kv.Key] = state;
+                Plugin.Log?.LogInfo($"Pilot state of '{ResolveUniqueName(ac)}': {state}");
+            }
+        }
+
         public static void OnAircraftSpawned(Aircraft aircraft, string uniqueName)
         {
             if (string.IsNullOrEmpty(uniqueName)) return;
@@ -722,7 +812,11 @@ namespace AircraftWaypoints
         private static FieldInfo f_aircraft;
         private static FieldInfo f_destination;
         private static FieldInfo f_controlInputs;
+        private static FieldInfo f_timeWithoutTarget;
         private static bool reflectionReady;
+        private static bool rtbFieldWarned;
+        private static readonly HashSet<int> announced = new HashSet<int>();
+        private static bool reflectionWarned;
 
         static void CacheReflection()
         {
@@ -731,6 +825,7 @@ namespace AircraftWaypoints
             f_aircraft = typeof(PilotBaseState).GetField("aircraft", flags);
             f_destination = typeof(PilotBaseState).GetField("destination", flags);
             f_controlInputs = typeof(PilotBaseState).GetField("controlInputs", flags);
+            f_timeWithoutTarget = typeof(AIPilotCombatModes).GetField("timeWithoutTarget", flags);
             reflectionReady = f_aircraft != null && f_destination != null && f_controlInputs != null;
         }
 
@@ -739,7 +834,15 @@ namespace AircraftWaypoints
             try
             {
                 CacheReflection();
-                if (!reflectionReady) return true;
+                if (!reflectionReady)
+                {
+                    if (!reflectionWarned)
+                    {
+                        reflectionWarned = true;
+                        Plugin.Log?.LogWarning($"CombatModes prefix: reflection failed (aircraft={f_aircraft != null}, destination={f_destination != null}, controlInputs={f_controlInputs != null})");
+                    }
+                    return true;
+                }
 
                 Aircraft aircraft = (Aircraft)f_aircraft.GetValue(__instance);
                 if (aircraft == null) return true;
@@ -747,13 +850,31 @@ namespace AircraftWaypoints
                 if (!WaypointManager.TryGetWaypointDestination(aircraft, out GlobalPosition destination, out float targetHeight, out float throttle, out bool aglMode, out bool rawFollow))
                     return true;
 
+                // Log the first time we take over each aircraft, so a failure to follow a
+                // route can be told apart from never getting control in the first place.
+                if (announced.Add(aircraft.GetInstanceID()))
+                    Plugin.Log?.LogInfo($"Flight override active for '{WaypointManager.ResolveUniqueName(aircraft)}'");
+
                 f_destination.SetValue(__instance, destination);
+
+                // The AI's 1s tick counts seconds without a target and switches the pilot to
+                // AIPilotLandingState after 15 of them (NoTarget mode) — the aircraft would fly
+                // the route for a quarter minute and then peel off to the nearest airbase.
+                // Keeping the counter at zero while we steer disables only that rule; the
+                // low-fuel landing check next to it is left alone.
+                if (f_timeWithoutTarget != null)
+                    f_timeWithoutTarget.SetValue(__instance, 0f);
+                else if (!rtbFieldWarned)
+                {
+                    rtbFieldWarned = true;
+                    Plugin.Log?.LogWarning("AIPilotCombatModes.timeWithoutTarget not found — AI may return to base after 15s without a target");
+                }
 
                 ControlInputs inputs = (ControlInputs)f_controlInputs.GetValue(__instance);
                 if (inputs != null)
                     inputs.throttle = throttle;
 
-                float effort = Plugin.Instance != null ? Plugin.Instance.turnSmoothness.Value : 0.5f;
+                float effort = Plugin.turnSmoothness?.Value ?? 0.5f;
 
                 // rawFollow: ignore terrain avoidance entirely, follow path exactly
                 // AGL mode: disable followTerrain (we compute altitude via raycast)
@@ -1152,6 +1273,19 @@ namespace AircraftWaypoints
             Plugin.Log?.LogInfo($"Waypoint data saved: {path} ({data.routes.Count} routes, {data.assignments.Count} assignments)");
         }
 
+        /// <summary>Persist assignments as soon as they change, not only on mission save.</summary>
+        public static void FlushIfDirty()
+        {
+            if (!WaypointManager.assignmentsDirty) return;
+
+            string missionName = MissionManager.CurrentMission?.Name;
+            if (string.IsNullOrEmpty(missionName)) return;   // nothing to key the file on yet
+
+            // clear only after a successful write, so a failed save is retried next tick
+            SaveMissionData(missionName);
+            WaypointManager.assignmentsDirty = false;
+        }
+
         public static bool LoadMissionData(string missionName)
         {
             string safeName = string.Join("_", missionName.Split(Path.GetInvalidFileNameChars()));
@@ -1339,7 +1473,7 @@ namespace AircraftWaypoints
 
         public void HandleInput()
         {
-            KeyCode key = Plugin.Instance != null ? Plugin.Instance.toggleKey.Value : KeyCode.F5;
+            KeyCode key = Plugin.toggleKey?.Value ?? KeyCode.F5;
             if (Input.GetKeyDown(key))
                 showUI = !showUI;
 
@@ -2595,10 +2729,40 @@ namespace AircraftWaypoints
 
     internal class AWFrameHelper : MonoBehaviour
     {
+        private float lastReconcile;
+
+        private void Awake()
+        {
+            SceneManager.sceneLoaded += OnSceneLoaded;
+        }
+
+        private void OnDestroy()
+        {
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+        }
+
+        private static void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
+        {
+            WaypointManager.ClearRuntime();
+        }
+
         private void Update()
         {
             Plugin.Instance?.waypointUI?.HandleInput();
             CameraPlayback.UpdatePlayback();
+
+            // Cheap safety net: pick up aircraft that were spawned by a path we do not patch.
+            if (Time.unscaledTime - lastReconcile >= 1f)
+            {
+                lastReconcile = Time.unscaledTime;
+                try
+                {
+                    WaypointManager.ReconcileAssignments();
+                    WaypointManager.LogPilotStates();
+                    WaypointFileIO.FlushIfDirty();
+                }
+                catch (Exception e) { Plugin.Log?.LogWarning($"Reconcile failed: {e.Message}"); }
+            }
         }
 
         private void OnGUI()
@@ -2609,18 +2773,22 @@ namespace AircraftWaypoints
 
     // ========== PLUGIN ==========
 
-    [BepInPlugin("com.noms.aircraftwaypoints", "Aircraft Waypoints", "2.1.0")]
+    [BepInPlugin("com.noms.aircraftwaypoints", "Aircraft Waypoints", "2.1.7")]
     public class Plugin : BaseUnityPlugin
     {
         internal static ManualLogSource Log;
         internal static Plugin Instance;
-        private Harmony harmony;
+        private static Harmony harmony;
 
         internal WaypointUI waypointUI;
-        internal ConfigEntry<KeyCode> toggleKey;
 
-        internal ConfigEntry<float> arrivalRadius;
-        internal ConfigEntry<float> turnSmoothness;
+        // Static on purpose: this MonoBehaviour does not survive the game's first scene load
+        // (see OnDestroy), and a destroyed MonoBehaviour compares equal to null under Unity's
+        // operator overload, so instance fields read through Plugin.Instance would silently
+        // fall back to defaults.
+        internal static ConfigEntry<KeyCode> toggleKey;
+        internal static ConfigEntry<float> arrivalRadius;
+        internal static ConfigEntry<float> turnSmoothness;
 
         private void Awake()
         {
@@ -2634,6 +2802,8 @@ namespace AircraftWaypoints
 
             harmony = new Harmony("com.noms.aircraftwaypoints");
             harmony.PatchAll();
+            foreach (var m in harmony.GetPatchedMethods())
+                Log.LogInfo($"Patched {m.DeclaringType?.Name}.{m.Name}");
 
             WaypointFileIO.Initialize();
             waypointUI = new WaypointUI();
@@ -2650,19 +2820,20 @@ namespace AircraftWaypoints
                 Log.LogWarning($"FrameHelper failed: {e.Message}");
             }
 
-            SceneManager.sceneLoaded += OnSceneLoaded;
-            Log.LogInfo("Aircraft Waypoints v2.0.0 loaded — F5 to toggle UI (Camera system added)");
+            Log.LogInfo($"Aircraft Waypoints v2.1.7 loaded — {toggleKey.Value} to toggle UI");
         }
 
-        private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
-        {
-            WaypointManager.ClearRuntime();
-        }
-
+        /// <summary>
+        /// Nuclear Option destroys the BepInEx manager GameObject — and with it every plugin
+        /// MonoBehaviour — during its very first scene load. This used to call
+        /// harmony.UnpatchSelf() here, which removed every patch a few frames after they were
+        /// applied; the plugin then appeared to load fine but none of its hooks ever ran.
+        /// Nothing is unpatched any more. Everything that must keep running lives on the
+        /// hidden AWFrameHelper object, which the scene load leaves alone.
+        /// </summary>
         private void OnDestroy()
         {
-            harmony?.UnpatchSelf();
-            SceneManager.sceneLoaded -= OnSceneLoaded;
+            Log?.LogInfo($"Plugin component destroyed by the game (frame {Time.frameCount}) — Harmony patches kept, helper object carries on");
         }
     }
 }

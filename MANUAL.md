@@ -134,7 +134,7 @@ Aircraft 탭에서 항공기 선택 → R/U/F 값 수정 → **Update Offset** �
 1. Save/Load 탭에서 파일 리스트 확인
 2. **Load** 클릭
 
-저장 위치: `BepInEx\plugins\WaypointData\*.json`
+저장 위치: DLL 옆 `WaypointData\*.json` (권장 설치 시 `BepInEx\plugins\AircraftWaypoints\WaypointData\`)
 
 ---
 

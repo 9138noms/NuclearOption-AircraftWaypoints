@@ -10,7 +10,6 @@ Custom waypoint routes for AI aircraft in Nuclear Option. Create cinematic fligh
 - **Camera Recording** — Fly the camera along a path and auto-place waypoints at configurable intervals
 - **Formation Flying** — Assign multiple aircraft to the same route with Right/Up/Forward offsets
 - **Route Modes** — Loop, OneShot, PingPong
-- **Auto Refuel** — Aircraft RTB on low fuel, refuel, then resume waypoint route (patrol)
 - **Auto Turn Braking** — Automatically slows down for sharp turns
 - **Visual Markers** — On-screen waypoint markers with distance, altitude lines, and route total distance
 - **Save/Load** — Save routes to JSON files, load across sessions
@@ -22,10 +21,16 @@ Custom waypoint routes for AI aircraft in Nuclear Option. Create cinematic fligh
 |-----|--------|
 | F5 | Toggle waypoint UI |
 
+## Requirements
+
+- Nuclear Option **0.34** or later (mod v2.1.1+; older builds break on the 0.34 assembly)
+- [BepInEx 5.x](https://github.com/BepInEx/BepInEx) (Unity Mono)
+
 ## Installation
 
-1. Install [BepInEx 5.x](https://github.com/BepInEx/BepInEx) (Unity Mono)
-2. Copy `AircraftWaypoints.dll` to `[Game Folder]\BepInEx\plugins\`
+1. Install BepInEx 5.x into the game folder and run the game once
+2. Copy `AircraftWaypoints.dll` to `[Game Folder]\BepInEx\plugins\AircraftWaypoints\`
+3. Saved routes are written next to the DLL, in `WaypointData\`
 
 ## Usage
 
@@ -49,6 +54,14 @@ Edit `BepInEx/config/com.noms.aircraftwaypoints.cfg`:
 - **Waypoint tracking is not perfect** — AI autopilot has its own flight characteristics and may not follow paths exactly. Use wider turns and higher altitudes for more reliable results
 - **Raw mode + low altitude = crash risk** — Terrain avoidance is disabled, ensure your path clears all obstacles
 - Routes persist in memory across Play→Return and editor sessions. Use Save/Load tab for permanent storage
+
+## Building from source
+
+```
+dotnet build -c Release -p:NuclearOptionDir="C:\Program Files (x86)\Steam\steamapps\common\Nuclear Option"
+```
+
+The game's assemblies and BepInEx are referenced from your install, never copied into the repository.
 
 ## License
 
