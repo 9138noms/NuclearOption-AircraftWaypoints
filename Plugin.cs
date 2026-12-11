@@ -457,7 +457,10 @@ namespace AircraftWaypoints
         {
             if (assignmentsByName.Count == 0) return;
 
-            var all = UnityEngine.Object.FindObjectsOfType<Aircraft>();
+            var all = (MissionManager.IsRunning
+                ? UnitRegistry.allAircraft.Where(u => u != null && u.gameObject.activeInHierarchy &&
+                    (u.hideFlags & HideFlags.DontSave) == 0).OrderBy(u => u.GetInstanceID()).ToArray()
+                : UnityEngine.Object.FindObjectsOfType<Aircraft>());
             foreach (var ac in all)
             {
                 if (ac == null || ac.disabled) continue;
